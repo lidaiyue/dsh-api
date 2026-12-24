@@ -26,6 +26,7 @@ test("bundled skill provider lists and loads dsh-api SKILL.md without frontmatte
   assert.equal(loaded.content.startsWith("---"), false);
   assert.match(loaded.content, /api\/collection\.json/);
   assert.match(loaded.content, /api\/environments\.json/);
+  assert.match(loaded.content, /api\/environments\.local\.json/);
   assert.match(loaded.content, /sanitizeCollection/);
 
   const storePath = join(candidate.resourceBase.path, "../../lib/api/store.js");

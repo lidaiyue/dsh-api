@@ -8,7 +8,8 @@ description: "Generate, update, or add test cases to dsh-api workspace files (ap
 为工作区生成或修改 `dsh-api` 插件数据时，直接写入工作区根目录下的：
 
 - `api/collection.json`（接口集合与测试用例）
-- `api/environments.json`（环境 `baseUrl`、公共 Header、变量）
+- `api/environments.json`（团队共享环境 `baseUrl`、公共 Header、非敏感变量）
+- `api/environments.local.json`（可选、建议加入 `.gitignore`：个人私有覆盖文件，用于存放 `token`/密码等敏感凭证，发请求时按环境 `id`/`name` 自动覆盖共享配置）
 
 每次修改已有文件前，**先读取现有内容并做增量合并**，保留用户已有的接口、`id`、`cases`、`hidden` 和环境配置，不要整文件覆盖。
 
@@ -94,7 +95,7 @@ description: "Generate, update, or add test cases to dsh-api workspace files (ap
   - `value` 必须是字符串（没有默认值时填 `""`）；`key` 不能为空。
 - **请求体** `body`：
   - `mode` 仅允许：`none`、`json`、`raw`、`urlencoded`、`form`。
-  - `mode: "none"` 时 `content` 必须为空字符串 `""`；`mode: "json"` 时 `content` 为合法 JSON 字符串，可附带 `schema`（类型名，≤ 200 字符）。
+  - `mode: "none"` 时 `content` 必须为空字符串 `""`；`mode: "json"` 时 `content` 为合法 JSON 字符串，可附带 `schema`（类型名，≤ 200 字符）；`mode: "form"` 为 `multipart/form-data`，每行 `key=value`，上传工作区文件用 `file=@相对路径`（限当前工作区内，≤ 16MB）。
 - **响应** `responses[]`（最多 20 项）：
   - `status` 必须是 `100`~`599` 的整数；`schema` 和 `example` 必须是字符串（`example` 需序列化为 JSON 字符串，不要直接放对象）。
 - **用例断言** `assertions[]`：
@@ -134,7 +135,8 @@ description: "Generate, update, or add test cases to dsh-api workspace files (ap
 - `version` 固定为 `1`，`environments` 最多 50 项。
 - `baseUrl` 为 `""` 或合法的 `http://` / `https://` 地址（不要以 `/` 结尾）。
 - `variables[].key` 匹配 `^[A-Za-z_][A-Za-z0-9_.-]{0,99}$`，同一环境内忽略大小写不得重复；`value` 必须是字符串。
-- 在接口中引用变量使用 `{{key}}` 语法。
+- 在接口中引用变量使用 `{{key}}` 语法（URL/Header 禁止含换行符，请求体允许包含多行值）。
+- 个人敏感变量（如真实 `token`、密码、API Key）应写入 `api/environments.local.json`（与 `api/environments.json` 结构完全一致，仅需填写要覆盖的环境 `id`/`name` 及字段），并提醒用户将该文件加入 `.gitignore`。
 
 ## 3. 写入后必须自检
 
@@ -146,12 +148,14 @@ import { readFile } from "node:fs/promises";
 import { sanitizeCollection, sanitizeEnvironments } from "<SKILL_BASE_DIR>/../../lib/api/store.js";
 sanitizeCollection(JSON.parse(await readFile("api/collection.json", "utf8")));
 console.log("collection.json OK");
-try {
-  const raw = await readFile("api/environments.json", "utf8");
-  sanitizeEnvironments(JSON.parse(raw));
-  console.log("environments.json OK");
-} catch (err) {
-  if (err && err.code !== "ENOENT") throw err;
+for (const file of ["api/environments.json", "api/environments.local.json"]) {
+  try {
+    const raw = await readFile(file, "utf8");
+    sanitizeEnvironments(JSON.parse(raw));
+    console.log(file + " OK");
+  } catch (err) {
+    if (err && err.code !== "ENOENT") throw err;
+  }
 }
 '
 ```
