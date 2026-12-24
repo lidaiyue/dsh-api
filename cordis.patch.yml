@@ -1,0 +1,6 @@
+# dsh-api bundle patch: mounts the API testing panel into any DSH
+# profile that lists this package in `dsh.profile.bundles`
+# (or installs it via `dsh plugin add`).
+- insert:
+    - id: dsh-api
+      name: '@lidaiyue/dsh-api'
