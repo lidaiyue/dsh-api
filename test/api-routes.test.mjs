@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { Readable } from "node:stream";
 import { createServer } from "node:http";
-import { mkdtemp, mkdir, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -486,4 +486,86 @@ test("request proxy resolves variables, sends headers/body and enforces limits",
   } finally {
     clearTimeout(timer);
   }
+
+  // Multiline variables are allowed in request bodies while still blocked in URLs/headers.
+  reply = await call("/request", {
+    cwd,
+    environmentId: "env_dev",
+    method: "POST",
+    path: "/echo",
+    body: { mode: "raw", content: "payload={{bad}}" },
+  });
+  assert.equal(reply.status, 200);
+  assert.equal(JSON.parse(reply.body.body).body, "payload=line1\nline2");
+
+  // Local environment overlay overrides secrets without modifying shared environments.json.
+  reply = await call("/environments/local/save", {
+    cwd,
+    environments: [{
+      id: "env_dev",
+      name: "dev",
+      baseUrl: "",
+      headers: [{ key: "X-Local-Auth", value: "Bearer {{localToken}}" }],
+      variables: [
+        { key: "password", value: "local-override" },
+        { key: "localToken", value: "tok_abc" },
+      ],
+    }],
+  });
+  assert.equal(reply.status, 200);
+  reply = await call("/environments", { cwd });
+  assert.equal(reply.body.localExists, true);
+  assert.equal(reply.body.environments[0].variables.find((v) => v.key === "password").value, "secret123");
+
+  reply = await call("/request", {
+    cwd,
+    environmentId: "env_dev",
+    method: "POST",
+    path: "/echo",
+    headers: [{ key: "X-Pass", value: "{{password}}" }],
+    body: { mode: "json", content: '{"p":"{{password}}"}' },
+  });
+  assert.equal(reply.status, 200);
+  const localEcho = JSON.parse(reply.body.body);
+  assert.equal(localEcho.headers["x-pass"], "local-override");
+  assert.equal(localEcho.headers["x-local-auth"], "Bearer tok_abc");
+
+  // Multipart form upload with @relative/path reads workspace files and blocks escapes.
+  await mkdir(join(cwd, "fixtures"), { recursive: true });
+  await writeFile(join(cwd, "fixtures/hello.txt"), "hello-upload");
+  reply = await call("/request", {
+    cwd,
+    environmentId: "env_dev",
+    method: "POST",
+    path: "/echo",
+    body: { mode: "form", content: "note=ok\nfile=@fixtures/hello.txt" },
+  });
+  assert.equal(reply.status, 200);
+  const uploadEcho = JSON.parse(reply.body.body);
+  assert.match(uploadEcho.headers["content-type"], /^multipart\/form-data; boundary=/);
+  assert.ok(uploadEcho.body.includes('filename="hello.txt"'));
+  assert.ok(uploadEcho.body.includes("hello-upload"));
+
+  reply = await call("/request", {
+    cwd,
+    environmentId: "env_dev",
+    method: "POST",
+    path: "/echo",
+    body: { mode: "form", content: "file=@../../etc/passwd" },
+  });
+  assert.equal(reply.status, 403);
+  assert.equal(reply.body.error, "outside");
+
+  const outsideDir = await mkdtemp(join(tmpdir(), "dsh-api-outside-"));
+  await writeFile(join(outsideDir, "secret.txt"), "top-secret");
+  await symlink(join(outsideDir, "secret.txt"), join(cwd, "fixtures/escape.txt"));
+  reply = await call("/request", {
+    cwd,
+    environmentId: "env_dev",
+    method: "POST",
+    path: "/echo",
+    body: { mode: "form", content: "file=@fixtures/escape.txt" },
+  });
+  assert.equal(reply.status, 403);
+  assert.equal(reply.body.error, "outside");
 });

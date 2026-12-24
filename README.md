@@ -33,7 +33,8 @@ dsh plugin --profile web add https://github.com/lidaiyue/dsh-api
 数据保存在当前工作区 `api/` 目录，便于提交 Git 团队共享：
 
 - `api/collection.json`：`folders`、`interfaces`、`cases`（version: 1）
-- `api/environments.json`：环境 `baseUrl`、公共 Header、变量列表（version: 1）
+- `api/environments.json`：团队共享的环境 `baseUrl`、公共 Header、非敏感变量列表（version: 1）
+- `api/environments.local.json`（可选，建议加入 `.gitignore`）：个人私有覆盖文件（同结构），发请求时按环境 `id`/`name` 自动覆盖 `baseUrl`、`headers`、`variables`，避免把个人 `token` / 密码提交到 Git
 
 ```json
 {
@@ -76,7 +77,8 @@ dsh plugin --profile web add https://github.com/lidaiyue/dsh-api
 
 - 所有路由校验工作区边界、同源/回环请求，仅接受当前工作区 `cwd`。
 - 请求通过服务端代理发送，解决浏览器 CORS；限制超时与响应体大小，仅允许 `http/https`。
-- 数据写入限定在 `api/collection.json` 与 `api/environments.json`，原子写入且权限 `0600`。
+- 数据写入限定在 `api/collection.json`、`api/environments.json` 与 `api/environments.local.json`，原子写入且权限 `0600`。
+- `form`（`multipart/form-data`）请求支持 `field=@relative/path/to/file` 上传工作区文件（经 `realpath` 校验限制在当前工作区内，单文件上限 16MB）。
 - 首版不执行任意 pre/post JS 脚本，使用声明式断言与变量提取。
 
 ## AI 对话生成（内置 Skill）
