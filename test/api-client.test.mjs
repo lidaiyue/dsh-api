@@ -107,8 +107,15 @@ test("client bundle loads and registers the right-column API tab", async () => {
   assert.match(style.textContent, /\.dap-root\{/);
 
   const titleNode = registeredSlots[1].component();
-  assert.equal(titleNode.type, "span");
-  assert.equal(Array.from(titleNode.children).join(""), "接口");
+  assert.equal(titleNode.type, fakeReact.Fragment);
+  assert.equal(titleNode.children.length, 2);
+  assert.equal(typeof titleNode.children[0].type, "function");
+  const iconNode = titleNode.children[0].type();
+  assert.equal(iconNode.type, "svg");
+  assert.equal(iconNode.props.width, 16);
+  assert.equal(iconNode.props.height, 16);
+  assert.equal(iconNode.props["aria-hidden"], true);
+  assert.equal(titleNode.children[1], "接口");
 
   // ⌘3 opens the API tab; pressing again collapses the sidebar; ⌃3 is accepted as the browser fallback.
   const keydown = listeners.find((item) => item.type === "keydown");
@@ -147,6 +154,19 @@ test("client bundle loads and registers the right-column API tab", async () => {
   assert.equal(source.includes("envVarEnv"), false);
   assert.equal(source.includes("envAvailable"), false);
   assert.equal(source.includes("envUnavailable"), false);
+
+  // Confirm sidebar collapse-all toggle and tab context menu are wired.
+  assert.match(source, /\.dap-side-search-row\{/);
+  assert.match(source, /\.dap-ctxmenu\{/);
+  assert.equal(source.includes("closeOtherTabs"), true);
+  assert.equal(source.includes("closeAllTabs"), true);
+  assert.equal(source.includes("toggleCollapseAll"), true);
+  assert.equal(source.includes("onContextMenu"), true);
+  assert.equal(source.includes("isFolderClosed"), true);
+  assert.match(source, /\.dap-opentabs-bar\{/);
+  assert.match(source, /\.dap-opentabs-more\{/);
+  assert.equal(source.includes("onWheel"), true);
+  assert.equal(source.includes("tabListDropdown"), true);
 });
 
 test("client helpers preserve metadata, handle case overrides and sync path params", async () => {
@@ -291,4 +311,88 @@ test("errorText formats network causes, target URL and raw details; keyboard hel
   assert.equal(isEditableTarget({ tagName: "TEXTAREA" }), true);
   assert.equal(isEditableTarget({ tagName: "BUTTON" }), false);
   assert.equal(isEditableTarget({ tagName: "DIV", isContentEditable: true }), true);
+});
+
+test("jsonPathGet blocks prototype properties and loadWorkspace guards error/revision state", async () => {
+  const source = await readFile(CLIENT_PATH, "utf8");
+  const m = /function jsonPathGet\([\s\S]*?\n    \}/.exec(source);
+  assert.ok(m, "jsonPathGet found");
+  const mod = { exports: {} };
+  vm.runInNewContext(m[0] + "\nmodule.exports = { jsonPathGet };", { module: mod, Array, String, Number, Object });
+  const { jsonPathGet } = mod.exports;
+
+  assert.deepEqual(JSON.parse(JSON.stringify(jsonPathGet({ data: { id: 7 } }, "$.data.id"))), { ok: true, value: 7 });
+  assert.equal(jsonPathGet({ a: 1 }, "$.toString").ok, false);
+  assert.equal(jsonPathGet({ a: 1 }, "$.constructor").ok, false);
+  assert.equal(jsonPathGet({ a: 1 }, "$.__proto__").ok, false);
+
+  // Confirm loadWorkspace checks collRes.error || envRes.error and resets revisions on workspace switch.
+  assert.match(source, /\(collRes && collRes\.error\) \|\| \(envRes && envRes\.error\)/);
+  assert.match(source, /if \(loadErrorRef\.current \|\| typeof collectionRevRef\.current !== "string"\)/);
+});
+
+test("sanitizeHistoryEntry redacts nested request headers and truncates nested request body content", async () => {
+  const source = await readFile(CLIENT_PATH, "utf8");
+  const extract = (pattern) => {
+    const m = pattern.exec(source);
+    assert.ok(m, "helper found: " + pattern);
+    return m[0];
+  };
+  const snippet = [
+    extract(/const HISTORY_BODY_MAX_CHARS = [^\n]+/),
+    extract(/const SENSITIVE_HISTORY_HEADERS = new Set\(\[[\s\S]*?\]\);/),
+    extract(/function redactHistoryHeaders\([\s\S]*?\n      \}/),
+    extract(/function sanitizeHistoryEntry\([\s\S]*?\n      \}/),
+    "module.exports = { sanitizeHistoryEntry, HISTORY_BODY_MAX_CHARS };",
+  ].join("\n");
+  const mod = { exports: {} };
+  vm.runInNewContext(snippet, { module: mod, Array, Set, String, Object });
+  const { sanitizeHistoryEntry, HISTORY_BODY_MAX_CHARS } = mod.exports;
+
+  const big = "x".repeat(HISTORY_BODY_MAX_CHARS + 50);
+  const sanitized = sanitizeHistoryEntry({
+    method: "POST",
+    path: "/login",
+    request: {
+      headers: [
+        { key: "Authorization", value: "Bearer s1" },
+        { key: "X-Auth-Token", value: "s2" },
+        { key: "X-Access-Token", value: "s3" },
+        { key: "Cookie", value: "sid=s4" },
+        { key: "Proxy-Authorization", value: "Basic s5" },
+        { key: "X-Api-Key", value: "s6" },
+        { key: "X-CSRF-Token", value: "s7" },
+        { key: "X-XSRF-Token", value: "s8" },
+        { key: "X-Safe", value: "keep" },
+      ],
+      body: { mode: "json", content: big },
+    },
+    response: { body: big },
+  });
+  const plain = JSON.parse(JSON.stringify(sanitized));
+  assert.deepEqual(
+    plain.request.headers.map((h) => [h.key, h.value]),
+    [
+      ["Authorization", "[redacted]"],
+      ["X-Auth-Token", "[redacted]"],
+      ["X-Access-Token", "[redacted]"],
+      ["Cookie", "[redacted]"],
+      ["Proxy-Authorization", "[redacted]"],
+      ["X-Api-Key", "[redacted]"],
+      ["X-CSRF-Token", "[redacted]"],
+      ["X-XSRF-Token", "[redacted]"],
+      ["X-Safe", "keep"],
+    ],
+  );
+  assert.equal(plain.request.body.content.length, HISTORY_BODY_MAX_CHARS);
+  assert.equal(plain.request.body.truncated, true);
+  assert.equal(plain.response.body.length, HISTORY_BODY_MAX_CHARS);
+  assert.equal(plain.response.truncated, true);
+
+  // Confirm workspaceChanged closes dialogs/menus and EnvDialog resets localLoaded/localRevRef on cwd change.
+  assert.match(source, /if \(workspaceChanged\) \{[\s\S]*?setDialog\(null\);[\s\S]*?setTabMenu\(null\);[\s\S]*?setTabListMenu\(null\);/);
+  assert.match(source, /prevCwdRef\.current === cwd[\s\S]*?setLocalLoaded\(false\);[\s\S]*?localRevRef\.current = undefined;/);
+  // Confirm runSingle clears running state on abort and tab bar attaches passive:false wheel listener.
+  assert.match(source, /if \(result\.aborted\) \{[\s\S]*?running: false, aborted: true/);
+  assert.match(source, /addEventListener\("wheel", onWheel, \{ passive: false \}\)/);
 });

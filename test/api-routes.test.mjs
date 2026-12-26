@@ -1,17 +1,23 @@
-import test from "node:test";
+import test, { mock } from "node:test";
 import assert from "node:assert/strict";
+import dnsPromises from "node:dns/promises";
 import { Readable } from "node:stream";
 import { createServer } from "node:http";
 import { mkdtemp, mkdir, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { brotliCompressSync, deflateSync, gzipSync } from "node:zlib";
 import { apply } from "../lib/api/index.js";
-import { executeRequest } from "../lib/api/request.js";
+import { createPinnedLookup, executeRequest, resolveRedirect, sanitizeHeaders } from "../lib/api/request.js";
 
-function mount(gate) {
+function mount(gate, extraCtx) {
   let handler = null;
   const ctx = {
+    get(name) {
+      if (extraCtx && Object.prototype.hasOwnProperty.call(extraCtx, name)) return extraCtx[name];
+      return undefined;
+    },
     inject(names, cb) {
       cb({
         effect(fn) { fn(); },
@@ -31,14 +37,19 @@ function mount(gate) {
       "sec-fetch-site": "same-origin",
       ...(extraHeaders || {}),
     };
+    req.socket = { remoteAddress: "127.0.0.1" };
     const chunks = [];
     const res = {
       writableEnded: false,
-      writeHead(status) { this.status = status; },
+      headers: {},
+      writeHead(status, headers) { this.status = status; this.headers = headers || {}; },
       end(buf) {
         this.writableEnded = true;
         chunks.push(Buffer.from(buf || ""));
-        resolve({ status: this.status, body: JSON.parse(Buffer.concat(chunks).toString() || "{}") });
+        const text = Buffer.concat(chunks).toString();
+        let parsed = text;
+        try { parsed = JSON.parse(text || "{}"); } catch {}
+        resolve({ status: this.status, headers: this.headers, body: parsed });
       },
     };
     handler(req, res);
@@ -568,4 +579,472 @@ test("request proxy resolves variables, sends headers/body and enforces limits",
   });
   assert.equal(reply.status, 403);
   assert.equal(reply.body.error, "outside");
+});
+
+test("SSRF blocking, redirect hardening, header stripping and charset decoding", async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), "dsh-api-ssrf-"));
+  let serverBBaseUrl = "";
+  const serverA = createServer((req, res) => {
+    const url = new URL(req.url, "http://127.0.0.1");
+    if (url.pathname === "/redir-cross") {
+      res.writeHead(302, { Location: serverBBaseUrl + "/echo" });
+      res.end();
+      return;
+    }
+    if (url.pathname === "/redir-same") {
+      res.writeHead(302, { Location: "/echo" });
+      res.end();
+      return;
+    }
+    if (url.pathname === "/redir-self") {
+      res.writeHead(302, { Location: "http://127.0.0.1:3000/plugins/dsh-api/config" });
+      res.end();
+      return;
+    }
+    if (url.pathname === "/redir-metadata") {
+      res.writeHead(302, { Location: "http://169.254.169.254/latest/meta-data/" });
+      res.end();
+      return;
+    }
+    if (url.pathname === "/redir-loop") {
+      res.writeHead(302, { Location: "/redir-loop" });
+      res.end();
+      return;
+    }
+    if (url.pathname === "/latin1") {
+      res.writeHead(200, { "Content-Type": "text/plain; charset=iso-8859-1" });
+      // "café" in ISO-8859-1: c a f 0xe9
+      res.end(Buffer.from([0x63, 0x61, 0x66, 0xe9]));
+      return;
+    }
+    if (url.pathname === "/bad-charset") {
+      res.writeHead(200, { "Content-Type": "text/plain; charset=bogus-charset-999" });
+      res.end(Buffer.from("hello-utf8", "utf8"));
+      return;
+    }
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ headers: req.headers, url: req.url, method: req.method }));
+  });
+  const serverB = createServer((req, res) => {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ headers: req.headers, url: req.url, method: req.method }));
+  });
+  await new Promise((resolve) => serverA.listen(0, "127.0.0.1", resolve));
+  await new Promise((resolve) => serverB.listen(0, "127.0.0.1", resolve));
+  const baseA = "http://127.0.0.1:" + serverA.address().port;
+  serverBBaseUrl = "http://127.0.0.1:" + serverB.address().port;
+  t.after(() => {
+    try { serverA.closeAllConnections?.(); } catch {}
+    try { serverB.closeAllConnections?.(); } catch {}
+    serverA.close();
+    serverB.close();
+  });
+
+  const call = mount({ check: async () => ({ ok: true }) });
+
+  // Block cloud metadata (including Alibaba Cloud 100.100.100.200 and AWS IPv6 IMDS fd00:ec2::254),
+  // link-local, unspecified, and IPv4-mapped metadata addresses.
+  for (const blocked of [
+    "http://169.254.169.254/latest/meta-data/",
+    "http://100.100.100.200/latest/meta-data/",
+    "http://[fd00:ec2::254]/latest/meta-data/",
+    "http://[::ffff:100.100.100.200]/",
+    "http://0.0.0.0:8080/",
+    "http://[fe80::1]/",
+    "http://[::]/",
+    "http://[::ffff:169.254.169.254]/",
+    "http://metadata.google.internal/computeMetadata/v1/",
+  ]) {
+    const reply = await call("/request", { cwd, method: "GET", url: blocked });
+    assert.equal(reply.status, 400, "should block " + blocked);
+    assert.equal(reply.body.error, "bad-url");
+  }
+
+  // Block DSH's own listening host+port (127.0.0.1:3000, localhost:3000, [::1]:3000), while allowing other loopback ports.
+  for (const selfUrl of [
+    "http://127.0.0.1:3000/plugins/dsh-api/config",
+    "http://localhost:3000/plugins/dsh-api/config",
+    "http://[::1]:3000/plugins/dsh-api/config",
+  ]) {
+    const reply = await call("/request", { cwd, method: "GET", url: selfUrl });
+    assert.equal(reply.status, 400, "should block self URL " + selfUrl);
+    assert.equal(reply.body.error, "bad-url");
+  }
+
+  // Redirect to self or cloud metadata is blocked on the hop.
+  let reply = await call("/request", { cwd, method: "GET", url: baseA + "/redir-self" });
+  assert.equal(reply.status, 400);
+  assert.equal(reply.body.error, "bad-url");
+
+  reply = await call("/request", { cwd, method: "GET", url: baseA + "/redir-metadata" });
+  assert.equal(reply.status, 400);
+  assert.equal(reply.body.error, "bad-url");
+
+  // Redirect loop stops after max 10 hops.
+  reply = await call("/request", { cwd, method: "GET", url: baseA + "/redir-loop" });
+  assert.equal(reply.status, 502);
+  assert.equal(reply.body.error, "request-failed");
+  assert.match(reply.body.detail, /Too many redirects/i);
+
+  // sanitizeHeaders strips sec-fetch-* and x-forwarded-* headers.
+  const sanitized = sanitizeHeaders([
+    { key: "Sec-Fetch-Site", value: "same-origin" },
+    { key: "Sec-Fetch-Mode", value: "navigate" },
+    { key: "Sec-Fetch-Dest", value: "document" },
+    { key: "X-Forwarded-For", value: "10.0.0.1" },
+    { key: "X-Forwarded-Proto", value: "https" },
+    { key: "X-Custom", value: "keep-me" },
+  ]);
+  assert.deepEqual(sanitized, { "x-custom": "keep-me" });
+
+  // Cross-origin redirect strips sensitive headers; same-origin redirect preserves them.
+  const sensitiveHeaders = [
+    { key: "Authorization", value: "Bearer topsecret" },
+    { key: "Cookie", value: "sid=xyz" },
+    { key: "X-Api-Key", value: "k_123" },
+    { key: "X-Auth-Token", value: "auth_123" },
+    { key: "X-Access-Token", value: "acc_123" },
+    { key: "X-Csrf-Token", value: "csrf_123" },
+    { key: "X-Xsrf-Token", value: "xsrf_123" },
+    { key: "X-Custom", value: "keep-me" },
+    { key: "Sec-Fetch-Site", value: "same-origin" },
+    { key: "Sec-Fetch-Mode", value: "navigate" },
+    { key: "Sec-Fetch-Dest", value: "document" },
+    { key: "X-Forwarded-For", value: "10.0.0.1" },
+  ];
+  reply = await call("/request", { cwd, method: "GET", url: baseA + "/redir-cross", headers: sensitiveHeaders });
+  assert.equal(reply.status, 200);
+  const crossEcho = JSON.parse(reply.body.body);
+  assert.equal(crossEcho.headers["authorization"], undefined);
+  assert.equal(crossEcho.headers["cookie"], undefined);
+  assert.equal(crossEcho.headers["x-api-key"], undefined);
+  assert.equal(crossEcho.headers["x-auth-token"], undefined);
+  assert.equal(crossEcho.headers["x-access-token"], undefined);
+  assert.equal(crossEcho.headers["x-csrf-token"], undefined);
+  assert.equal(crossEcho.headers["x-xsrf-token"], undefined);
+  assert.equal(crossEcho.headers["sec-fetch-site"], undefined);
+  assert.equal(crossEcho.headers["sec-fetch-dest"], undefined);
+  assert.notEqual(crossEcho.headers["sec-fetch-mode"], "navigate");
+  assert.equal(crossEcho.headers["x-forwarded-for"], undefined);
+  assert.equal(crossEcho.headers["x-custom"], "keep-me");
+
+  reply = await call("/request", { cwd, method: "GET", url: baseA + "/redir-same", headers: sensitiveHeaders });
+  assert.equal(reply.status, 200);
+  const sameEcho = JSON.parse(reply.body.body);
+  assert.equal(sameEcho.headers["authorization"], "Bearer topsecret");
+  assert.equal(sameEcho.headers["cookie"], "sid=xyz");
+  assert.equal(sameEcho.headers["x-api-key"], "k_123");
+  assert.equal(sameEcho.headers["x-auth-token"], "auth_123");
+  assert.equal(sameEcho.headers["x-access-token"], "acc_123");
+  assert.equal(sameEcho.headers["x-csrf-token"], "csrf_123");
+  assert.equal(sameEcho.headers["x-xsrf-token"], "xsrf_123");
+  assert.equal(sameEcho.headers["sec-fetch-site"], undefined);
+  assert.equal(sameEcho.headers["x-forwarded-for"], undefined);
+
+  // Success response url strips embedded userinfo.
+  const userinfoUrl = new URL(baseA + "/echo");
+  userinfoUrl.username = "alice";
+  userinfoUrl.password = "s3cr3t";
+  reply = await call("/request", { cwd, method: "GET", url: userinfoUrl.href });
+  assert.equal(reply.status, 200);
+  assert.equal(reply.body.url, baseA + "/echo");
+  assert.equal(reply.body.url.includes("alice"), false);
+  assert.equal(reply.body.url.includes("s3cr3t"), false);
+
+  // HTTPS -> HTTP redirect downgrade is rejected.
+  assert.throws(
+    () => resolveRedirect(
+      new URL("https://127.0.0.1:" + serverA.address().port + "/start"),
+      "http://127.0.0.1:" + serverA.address().port + "/echo",
+      "GET",
+      {},
+      302,
+      "GET https://127.0.0.1/start",
+    ),
+    (err) => err && err.message === "bad-url" && /downgrade/i.test(err.detail || ""),
+  );
+
+  // DNS rebinding TOCTOU: dns.lookup is called exactly once per hop and pinned for the socket.
+  let lookupCalls = 0;
+  const lookupMock = mock.method(dnsPromises, "lookup", async (hostname) => {
+    lookupCalls += 1;
+    if (hostname === "rebind.test" && lookupCalls === 1) {
+      return [{ address: "127.0.0.1", family: 4 }];
+    }
+    return [{ address: "169.254.169.254", family: 4 }];
+  });
+  try {
+    const res = await executeRequest({
+      url: "http://rebind.test:" + serverA.address().port + "/echo",
+      method: "GET",
+      headers: [{ key: "X-Rebind", value: "ok" }],
+    });
+    assert.equal(res.status, 200);
+    assert.equal(lookupCalls, 1, "DNS must be resolved exactly once per hop");
+    const body = JSON.parse(res.body);
+    assert.equal(body.headers["x-rebind"], "ok");
+    assert.equal(body.headers["host"], "rebind.test:" + serverA.address().port);
+  } finally {
+    lookupMock.mock.restore();
+  }
+
+  // createPinnedLookup supports both all:true and single-address callback forms and family filtering.
+  const pinned = createPinnedLookup([{ address: "127.0.0.1", family: 4 }]);
+  const allResult = await new Promise((resolve, reject) => {
+    pinned("rebind.test", { all: true }, (err, addrs) => (err ? reject(err) : resolve(addrs)));
+  });
+  assert.deepEqual(allResult, [{ address: "127.0.0.1", family: 4 }]);
+  const singleResult = await new Promise((resolve, reject) => {
+    pinned("rebind.test", {}, (err, address, family) => (err ? reject(err) : resolve({ address, family })));
+  });
+  assert.deepEqual(singleResult, { address: "127.0.0.1", family: 4 });
+  await assert.rejects(
+    () => new Promise((resolve, reject) => {
+      pinned("rebind.test", { family: 6 }, (err, address) => (err ? reject(err) : resolve(address)));
+    }),
+    (err) => err && err.code === "ENOTFOUND",
+  );
+
+  // Non-UTF-8 text response decoded via Content-Type charset with UTF-8 fallback.
+  reply = await call("/request", { cwd, method: "GET", url: baseA + "/latin1" });
+  assert.equal(reply.status, 200);
+  assert.equal(reply.body.body, "café");
+
+  reply = await call("/request", { cwd, method: "GET", url: baseA + "/bad-charset" });
+  assert.equal(reply.status, 200);
+  assert.equal(reply.body.body, "hello-utf8");
+});
+
+test("@path secret blocklist, variable-injection prevention, @@ escape and upload size caps", async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), "dsh-api-upload-"));
+  const echo = await startEchoServer();
+  t.after(() => {
+    try { echo.server.closeAllConnections?.(); } catch {}
+    echo.server.close();
+  });
+  await mkdir(join(cwd, "fixtures"), { recursive: true });
+  await mkdir(join(cwd, ".git"), { recursive: true });
+  await mkdir(join(cwd, ".ssh"), { recursive: true });
+  await mkdir(join(cwd, "api"), { recursive: true });
+  await writeFile(join(cwd, "fixtures/hello.txt"), "safe-payload");
+  await writeFile(join(cwd, ".env"), "SECRET=1");
+  await writeFile(join(cwd, ".env.production"), "SECRET=2");
+  await writeFile(join(cwd, ".git/config"), "[core]");
+  await writeFile(join(cwd, ".ssh/id_rsa"), "PRIVATE KEY");
+  await writeFile(join(cwd, "fixtures/cert.pem"), "PEM");
+  await writeFile(join(cwd, "api/environments.local.json"), '{"version":1,"environments":[]}');
+  await symlink(join(cwd, ".env"), join(cwd, "fixtures/innocent-link.txt"));
+
+  const call = mount({ check: async () => ({ ok: true }) });
+
+  // Secret files and secret directories are blocked with 403 secret-path (including symlinks to secrets).
+  for (const secretRef of [
+    ".env",
+    ".env.production",
+    ".git/config",
+    ".ssh/id_rsa",
+    "fixtures/cert.pem",
+    "api/environments.local.json",
+    "fixtures/innocent-link.txt",
+    ".aws/credentials",
+  ]) {
+    const reply = await call("/request", {
+      cwd,
+      method: "POST",
+      url: echo.baseUrl + "/echo",
+      body: { mode: "form", content: "file=@" + secretRef },
+    });
+    assert.equal(reply.status, 403, "should block secret upload " + secretRef);
+    assert.equal(reply.body.error, "secret-path");
+  }
+
+  // Variable-injected @path is sent as plain text, never read from disk.
+  let reply = await call("/request", {
+    cwd,
+    method: "POST",
+    url: echo.baseUrl + "/echo",
+    variables: {
+      injected: "@fixtures/hello.txt",
+      multiline: "ok\nfile=@fixtures/hello.txt",
+      user: "alice",
+    },
+    body: {
+      mode: "form",
+      content: "note={{injected}}\nmulti={{multiline}}\nhandle=@@{{user}}",
+    },
+  });
+  assert.equal(reply.status, 200);
+  const formBody = JSON.parse(reply.body.body).body;
+  assert.ok(formBody.includes("@fixtures/hello.txt"), "variable value sent verbatim as text");
+  assert.equal(formBody.includes("safe-payload"), false, "variable must not trigger file upload");
+  assert.ok(formBody.includes("@alice"), "@@ escapes literal @");
+
+  // Cumulative upload byte cap (>16MB total across multiple parts) returns 413 too-large.
+  const chunk9mb = Buffer.alloc(9 * 1024 * 1024, 65);
+  await writeFile(join(cwd, "fixtures/part1.bin"), chunk9mb);
+  await writeFile(join(cwd, "fixtures/part2.bin"), chunk9mb);
+  reply = await call("/request", {
+    cwd,
+    method: "POST",
+    url: echo.baseUrl + "/echo",
+    body: { mode: "form", content: "a=@fixtures/part1.bin\nb=@fixtures/part2.bin" },
+  });
+  assert.equal(reply.status, 413);
+  assert.equal(reply.body.error, "too-large");
+
+  // More than 20 file parts returns 413 too-large.
+  const manyLines = Array.from({ length: 21 }, (_, i) => `f${i}=@fixtures/hello.txt`).join("\n");
+  reply = await call("/request", {
+    cwd,
+    method: "POST",
+    url: echo.baseUrl + "/echo",
+    body: { mode: "form", content: manyLines },
+  });
+  assert.equal(reply.status, 413);
+  assert.equal(reply.body.error, "too-large");
+});
+
+test("route preserves 401 Unauthorized, maps duplicate-variable to 400 and sets nosniff", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "dsh-api-auth-"));
+  const call401 = mount(
+    { check: async () => ({ ok: true }) },
+    { connection: { admit: () => ({ rejection: 401 }) } },
+  );
+  const unauthorized = await call401("/config", { cwd });
+  assert.equal(unauthorized.status, 401);
+
+  const call = mount({ check: async () => ({ ok: true }) });
+  const ok = await call("/config", { cwd });
+  assert.equal(ok.status, 200);
+  assert.equal(ok.headers["X-Content-Type-Options"], "nosniff");
+
+  const dup = await call("/environments/save", {
+    cwd,
+    environments: [{
+      id: "env_1",
+      name: "dev",
+      baseUrl: "http://127.0.0.1:8080",
+      headers: [],
+      variables: [{ key: "token", value: "1" }, { key: "TOKEN", value: "2" }],
+    }],
+  });
+  assert.equal(dup.status, 400);
+  assert.equal(dup.body.error, "duplicate-variable");
+
+  // Corrupt environments.local.json is reported explicitly (not silently swallowed).
+  await mkdir(join(cwd, "api"), { recursive: true });
+  await writeFile(join(cwd, "api/environments.local.json"), "{corrupt-json");
+  const envReply = await call("/environments", { cwd });
+  assert.equal(envReply.status, 400);
+  assert.equal(envReply.body.error, "invalid-config");
+
+  const reqReply = await call("/request", { cwd, environmentId: "env_1", method: "GET", url: "http://127.0.0.1:8080/x" });
+  assert.equal(reqReply.status, 400);
+  assert.equal(reqReply.body.error, "invalid-config");
+
+  // dispatch catch block skips writing when res.writableEnded is already true.
+  let handler = null;
+  apply({
+    get() { return undefined; },
+    inject(_names, cb) {
+      cb({
+        effect(fn) { fn(); },
+        webServer: { register(route) { handler = route.handler; return () => {}; } },
+      });
+    },
+  }, {
+    async check() {
+      return { ok: true };
+    },
+  });
+  let writeHeadCalls = 0;
+  let endCalls = 0;
+  const reqPost = Readable.from([Buffer.from(JSON.stringify({ cwd }))]);
+  reqPost.method = "POST";
+  reqPost.url = "/plugins/dsh-api/config";
+  reqPost.headers = {
+    "content-type": "application/json",
+    host: "127.0.0.1:3000",
+    origin: "http://127.0.0.1:3000",
+    "sec-fetch-site": "same-origin",
+  };
+  reqPost.socket = { remoteAddress: "127.0.0.1" };
+  const alreadyEndedRes = {
+    writableEnded: false,
+    writeHead() { writeHeadCalls += 1; },
+    end() {
+      endCalls += 1;
+      this.writableEnded = true;
+      throw new Error("socket closed after end");
+    },
+  };
+  await handler(reqPost, alreadyEndedRes);
+  assert.equal(writeHeadCalls, 1, "dispatch catch must not write headers again after writableEnded");
+  assert.equal(endCalls, 1);
+});
+
+test("executeRequest decompresses gzip/x-gzip/deflate/br, bounds zip-bombs, and rejects premature close", async () => {
+  const payload = JSON.stringify({ hello: "compressed-world" });
+  const bombBytes = gzipSync(Buffer.alloc(5 * 1024 * 1024, 65)); // > 4MB MAX_RESPONSE_BYTES
+  const server = createServer((req, res) => {
+    if (req.url === "/gzip") {
+      res.writeHead(200, { "Content-Type": "application/json", "Content-Encoding": "gzip" });
+      res.end(gzipSync(payload));
+      return;
+    }
+    if (req.url === "/x-gzip") {
+      res.writeHead(200, { "Content-Type": "application/json", "Content-Encoding": "x-gzip" });
+      res.end(gzipSync(payload));
+      return;
+    }
+    if (req.url === "/deflate") {
+      res.writeHead(200, { "Content-Type": "application/json", "Content-Encoding": "deflate" });
+      res.end(deflateSync(payload));
+      return;
+    }
+    if (req.url === "/br") {
+      res.writeHead(200, { "Content-Type": "application/json", "Content-Encoding": "br" });
+      res.end(brotliCompressSync(payload));
+      return;
+    }
+    if (req.url === "/bomb") {
+      res.writeHead(200, { "Content-Type": "text/plain", "Content-Encoding": "gzip" });
+      res.end(bombBytes);
+      return;
+    }
+    if (req.url === "/drop") {
+      res.writeHead(200, { "Content-Type": "text/plain", "Content-Length": "100" });
+      res.write("partial");
+      setTimeout(() => req.socket.destroy(), 10);
+      return;
+    }
+    res.writeHead(204, { "Content-Encoding": "gzip" });
+    res.end();
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const baseUrl = "http://127.0.0.1:" + server.address().port;
+  try {
+    for (const enc of ["/gzip", "/x-gzip", "/deflate", "/br"]) {
+      const out = await executeRequest({ method: "GET", url: baseUrl + enc });
+      assert.equal(out.status, 200);
+      assert.equal(out.body, payload, enc + " must decompress");
+      assert.equal(out.truncated, false);
+    }
+
+    const noContent = await executeRequest({ method: "GET", url: baseUrl + "/204" });
+    assert.equal(noContent.status, 204);
+    assert.equal(noContent.body, "");
+
+    const bomb = await executeRequest({ method: "GET", url: baseUrl + "/bomb" });
+    assert.equal(bomb.status, 200);
+    assert.equal(bomb.truncated, true);
+    assert.equal(bomb.size, 4 * 1024 * 1024);
+
+    await assert.rejects(
+      () => executeRequest({ method: "GET", url: baseUrl + "/drop" }),
+      (err) => err && err.message === "request-failed",
+    );
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
 });

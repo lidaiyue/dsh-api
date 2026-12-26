@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import { parseImportText } from "../lib/api/import.js";
+import { parseFormEntries } from "../lib/api/request.js";
 
 test("parses OpenAPI 3.x JSON with $ref schemas and servers", () => {
   const doc = {
@@ -158,4 +159,194 @@ test("parses cURL commands including continuations, auth and forms", () => {
 
   assert.throws(() => parseImportText("   "), /empty-import/);
   assert.throws(() => parseImportText("not valid json or curl"), /unsupported-format/);
+});
+
+test("blocks prototype traversal in OpenAPI $ref and caps deep recursion", () => {
+  // Prototype $ref lookup must not resolve inherited Object.prototype properties.
+  const protoDoc = {
+    openapi: "3.0.3",
+    paths: {
+      "/proto": {
+        post: {
+          requestBody: {
+            content: {
+              "application/json": { schema: { $ref: "#/constructor/prototype" } },
+            },
+          },
+        },
+      },
+    },
+  };
+  const protoResult = parseImportText(JSON.stringify(protoDoc));
+  assert.equal(protoResult.endpoints.length, 1);
+  assert.deepEqual(JSON.parse(protoResult.endpoints[0].params.bodyExample), {});
+
+  // Deeply nested schema properties must not overflow the stack.
+  let deepSchema = { type: "string" };
+  for (let i = 0; i < 400; i += 1) {
+    deepSchema = { type: "object", properties: { next: deepSchema } };
+  }
+  const deepDoc = {
+    openapi: "3.0.3",
+    paths: {
+      "/deep": {
+        post: {
+          requestBody: {
+            content: { "application/json": { schema: deepSchema } },
+          },
+        },
+      },
+    },
+  };
+  const deepResult = parseImportText(JSON.stringify(deepDoc));
+  assert.equal(deepResult.endpoints.length, 1);
+  assert.ok(typeof deepResult.endpoints[0].params.bodyExample === "string");
+
+  // Deeply nested Postman folders must terminate cleanly with truncated warning.
+  let nested = [{ name: "Leaf", request: { method: "GET", url: "https://demo.local/leaf" } }];
+  for (let i = 0; i < 80; i += 1) {
+    nested = [{ name: "Folder " + i, item: nested }];
+  }
+  const postmanDoc = { info: { name: "Deep" }, item: nested };
+  const pmResult = parseImportText(JSON.stringify(postmanDoc));
+  assert.equal(pmResult.format, "postman");
+  assert.ok(pmResult.warnings.includes("truncated"));
+});
+
+test("escapes leading @ in OpenAPI and Postman multipart/form-data values", () => {
+  const oaDoc = {
+    openapi: "3.0.3",
+    paths: {
+      "/upload": {
+        post: {
+          requestBody: {
+            content: {
+              "multipart/form-data": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    secret: { type: "string", example: "@.env" },
+                    doubleAt: { type: "string", example: "@@literal" },
+                    atOnly: { type: "string", example: "@" },
+                    email: { type: "string", example: "user@example.com" },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+  };
+  const oaResult = parseImportText(JSON.stringify(oaDoc));
+  assert.equal(oaResult.endpoints[0].params.bodyMode, "form");
+  assert.equal(
+    oaResult.endpoints[0].params.bodyExample,
+    "secret=@@.env\ndoubleAt=@@@literal\natOnly=@@\nemail=user@example.com",
+  );
+
+  const pmDoc = {
+    info: { name: "Upload Test" },
+    item: [{
+      name: "Form",
+      request: {
+        method: "POST",
+        url: "https://demo.local/upload",
+        body: {
+          mode: "formdata",
+          formdata: [
+            { key: "secret", value: "@.ssh/id_rsa", type: "text" },
+            { key: "doubleAt", value: "@@foo", type: "text" },
+            { key: "email", value: "a@b.com", type: "text" },
+          ],
+        },
+      },
+    }],
+  };
+  const pmResult = parseImportText(JSON.stringify(pmDoc));
+  assert.equal(pmResult.endpoints[0].params.bodyMode, "form");
+  assert.equal(
+    pmResult.endpoints[0].params.bodyExample,
+    "secret=@@.ssh/id_rsa\ndoubleAt=@@@foo\nemail=a@b.com",
+  );
+});
+
+test("serializes unsafe multipart form keys/values as JSON and caps schemaTypeName recursion", () => {
+  const oaDoc = {
+    openapi: "3.0.3",
+    paths: {
+      "/inject": {
+        post: {
+          requestBody: {
+            content: {
+              "multipart/form-data": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    note: { type: "string", example: "ok\nfile=@.env" },
+                    "#comment": { type: "string", example: "val" },
+                    "a=b": { type: "string", example: "1\r\nsecret=@.ssh/id_rsa" },
+                    "{k}": { type: "string", example: "@.env" },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+  };
+  const oaRes = parseImportText(JSON.stringify(oaDoc));
+  const oaBody = oaRes.endpoints[0].params.bodyExample;
+  assert.ok(oaBody.startsWith("{"), "unsafe form entries must serialize as JSON");
+  const oaEntries = parseFormEntries(oaBody);
+  assert.ok(Array.isArray(oaEntries) && oaEntries.length === 4);
+  assert.ok(oaEntries.every((entry) => entry.isFile === false));
+  assert.equal(oaEntries.find((e) => e.key === "note").value, "ok\nfile=@.env");
+  assert.equal(oaEntries.find((e) => e.key === "{k}").value, "@.env");
+
+  const pmDoc = {
+    info: { name: "Inject Test" },
+    item: [{
+      name: "Form",
+      request: {
+        method: "POST",
+        url: "https://demo.local/upload",
+        body: {
+          mode: "formdata",
+          formdata: [
+            { key: "note", value: "hi\nfile=@.env", type: "text" },
+            { key: "dup", value: "1", type: "text" },
+            { key: "dup", value: "@.env", type: "text" },
+          ],
+        },
+      },
+    }],
+  };
+  const pmRes = parseImportText(JSON.stringify(pmDoc));
+  const pmEntries = parseFormEntries(pmRes.endpoints[0].params.bodyExample);
+  assert.ok(Array.isArray(pmEntries) && pmEntries.length === 3);
+  assert.ok(pmEntries.every((entry) => entry.isFile === false));
+  assert.equal(pmEntries.filter((e) => e.key === "dup").length, 2);
+
+  // Deeply nested array schema must not overflow schemaTypeName recursion.
+  let deepArr = { type: "string" };
+  for (let i = 0; i < 400; i += 1) {
+    deepArr = { type: "array", items: deepArr };
+  }
+  const arrDoc = {
+    openapi: "3.0.3",
+    paths: {
+      "/arr": {
+        post: {
+          requestBody: {
+            content: { "application/json": { schema: deepArr } },
+          },
+        },
+      },
+    },
+  };
+  const arrRes = parseImportText(JSON.stringify(arrDoc));
+  assert.equal(arrRes.endpoints.length, 1);
+  assert.ok(arrRes.endpoints[0].params.bodyType.startsWith("Array<"));
 });

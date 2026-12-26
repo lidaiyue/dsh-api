@@ -6,13 +6,16 @@ import { join } from "node:path";
 
 import {
   COLLECTION_REL,
+  ENVIRONMENTS_LOCAL_REL,
   ENVIRONMENTS_REL,
   emptyCollection,
+  findEnvironment,
   readCollection,
   readEnvironmentsRaw,
   sanitizeCollection,
   sanitizeEnvironment,
   saveCollection,
+  saveCollectionWithRevision,
   saveEnvironments,
 } from "../lib/api/store.js";
 import {
@@ -227,4 +230,40 @@ test("saves and lists environments with revision check", async () => {
   const list = await publicEnvironments(cwd, parsed.environments);
   assert.equal(list[0].variables[0].value, "admin");
   assert.equal(list[0].headers[1].enabled, false);
+});
+
+test("serializes concurrent saves with per-path mutex, uses 0700 api dir and guards non-file targets", async () => {
+  const cwd = await workspace();
+  const initial = await saveCollectionWithRevision(cwd, sampleCollection());
+  const dirMode = (await stat(join(cwd, "api"))).mode & 0o777;
+  assert.equal(dirMode, 0o700);
+
+  const editA = sampleCollection();
+  editA.interfaces[0].name = "edit-A";
+  const editB = sampleCollection();
+  editB.interfaces[0].name = "edit-B";
+
+  const results = await Promise.allSettled([
+    saveCollectionWithRevision(cwd, editA, initial.revision),
+    saveCollectionWithRevision(cwd, editB, initial.revision),
+  ]);
+  const fulfilled = results.filter((r) => r.status === "fulfilled");
+  const rejected = results.filter((r) => r.status === "rejected");
+  assert.equal(fulfilled.length, 1, "exactly one concurrent save with same revision succeeds");
+  assert.equal(rejected.length, 1, "second concurrent save rejects with conflict");
+  assert.match(String(rejected[0].reason), /conflict/);
+
+  // Non-file target (directory at api/collection.json) is rejected in readRevision too.
+  const cwdDir = await workspace();
+  await mkdir(join(cwdDir, COLLECTION_REL), { recursive: true });
+  await assert.rejects(() => saveCollectionWithRevision(cwdDir, sampleCollection(), "abc"), /invalid-config/);
+
+  // Corrupt environments.local.json rejects in findEnvironment instead of silently falling back.
+  await mkdir(join(cwd, "api"), { recursive: true });
+  await writeFile(join(cwd, ENVIRONMENTS_REL), JSON.stringify({
+    version: 1,
+    environments: [{ id: "env_dev", name: "dev", baseUrl: "http://127.0.0.1:8080", headers: [], variables: [] }],
+  }));
+  await writeFile(join(cwd, ENVIRONMENTS_LOCAL_REL), "{not valid json");
+  await assert.rejects(() => findEnvironment(cwd, "env_dev"), /invalid-config/);
 });
