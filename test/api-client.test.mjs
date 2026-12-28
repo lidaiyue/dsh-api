@@ -395,4 +395,13 @@ test("sanitizeHistoryEntry redacts nested request headers and truncates nested r
   // Confirm runSingle clears running state on abort and tab bar attaches passive:false wheel listener.
   assert.match(source, /if \(result\.aborted\) \{[\s\S]*?running: false, aborted: true/);
   assert.match(source, /addEventListener\("wheel", onWheel, \{ passive: false \}\)/);
+
+  // Confirm response pane, case response card, and modals keep fixed heights when switching tabs/scopes.
+  assert.match(source, /\.dap-resp\{flex:0 0 46%;min-height:120px;/);
+  assert.match(source, /\.dap-resp-head\{[^}]*flex-wrap:nowrap;/);
+  assert.match(source, /\.dap-resp-toolbar\{[^}]*flex-wrap:nowrap;/);
+  assert.match(source, /\.dap-case-resp\{flex:none;height:280px;/);
+  assert.match(source, /\.dap-case-editor>\*\{flex:none\}/);
+  assert.match(source, /\.dap-modal\{[^}]*height:min\(680px,86vh\);/);
+  assert.match(source, /\.dap-modal-body>\.dap-detect-groups\{flex:1 1 auto;min-height:160px;max-height:none\}/);
 });
