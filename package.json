@@ -1,6 +1,6 @@
 {
   "name": "@lidaiyue/dsh-api",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "API testing panel for the DeepSeek Harness Web right column: Spring endpoint detection, request debugging, environments, cases and assertions.",
   "type": "module",
   "engines": {
