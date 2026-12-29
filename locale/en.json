@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "API Client",
+    "description": "API testing panel for the DSH Web right column: Spring endpoint detection, request debugging, environments, cases and assertions."
+  }
+}
